@@ -17,6 +17,7 @@ package plan
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -32,7 +33,6 @@ import (
 )
 
 type ivfIndexContext struct {
-	vecCtx          *vectorSortContext
 	metaDef         *plan.IndexDef
 	idxDef          *plan.IndexDef
 	entriesDef      *plan.IndexDef
@@ -49,9 +49,8 @@ type ivfIndexContext struct {
 	pushdownEnabled bool
 
 	isAutoMode bool
-	// Ordinary ORDER BY must retain NULL rows even when session settings
-	// choose ANN. Explicit BY RANK opts into the existing candidate semantics.
-	preserveSQLNulls bool
+	// Ordinary ORDER BY qualifies rows before ranking and includes NULL scores.
+	ordinarySQL bool
 }
 
 // shouldUseForceMode determines if force mode (full table scan) should be used
@@ -660,7 +659,6 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		entryType == types.T_array_int8 || entryType == types.T_array_uint8)
 
 	return &ivfIndexContext{
-		vecCtx:          vecCtx,
 		metaDef:         metaDef,
 		idxDef:          idxDef,
 		entriesDef:      entriesDef,
@@ -677,8 +675,8 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		pushdownEnabled: (mode == "pre"),
 
 		// Auto mode fields.
-		isAutoMode:       isAutoMode,
-		preserveSQLNulls: vecCtx.rankOption == nil,
+		isAutoMode:  isAutoMode,
+		ordinarySQL: vecCtx.rankOption == nil,
 	}, nil
 }
 
@@ -702,6 +700,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	projNode := vecCtx.projNode
 	sortNode := vecCtx.sortNode
 	scanNode := vecCtx.scanNode
+	if len(scanNode.BindingTags) == 0 {
+		return nodeID, nil
+	}
+	scanTag := scanNode.BindingTags[0]
 	childNode := vecCtx.childNode
 	orderExpr := vecCtx.orderExpr
 	limit := vecCtx.limit
@@ -726,69 +728,38 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	}
 	// A sequence or volatile filter cannot run in both PRE scans: leave the query
 	// to the exact sort.
-	ordinaryFilter := ivfCtx.preserveSQLNulls && len(scanNode.FilterList) > 0
-	if (ivfCtx.pushdownEnabled || vecCtx.hasMembership || ordinaryFilter) && !builder.vectorPreFilterReplaySafe(vecCtx) {
+	if (ivfCtx.pushdownEnabled || vecCtx.hasMembership || ivfCtx.ordinarySQL && len(scanNode.FilterList) > 0) &&
+		!builder.vectorPreFilterReplaySafe(vecCtx) {
 		return nodeID, nil
 	}
-	// The vector scan truncates its candidate stream before any residual
-	// table-scan predicate can run.  If an indexed distance predicate remains
-	// after range extraction, keeping the rewrite would silently discard
-	// qualifying rows outside that candidate prefix.  Apply this fail-closed
-	// check to both exact and lossy index entries: lossy scores cannot prove
-	// exact SQL distance predicates safe after truncation.  Extract from a
-	// private copy because getDistRangeFromFilters compacts its input slice in
-	// place; AUTO must make this decision before it builds adaptive branches.
-	needsNullCandidates := false
-	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
-	if err != nil {
-		return nodeID, err
+	// Extract on a private slice so declining the rewrite keeps every source
+	// predicate. Lossy scores cannot enforce exact SQL distance comparisons.
+	filters := scanNode.FilterList
+	var distRange *plan.DistRange
+	if !ivfCtx.lossyEntries && len(filters) > 0 {
+		filters, distRange = builder.getDistRangeFromFilters(
+			slices.Clone(filters), ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg, scanTag)
 	}
-	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
-	if err != nil {
-		return nodeID, err
+	if filtersContainIndexedDistanceExpr(filters, scanTag, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg) {
+		if ivfCtx.isAutoMode && prepared == nil {
+			builder.forceAdaptiveVectorRegion(vecCtx)
+		}
+		return nodeID, nil
 	}
 	var runtimeQuery *plan.Expr
-	if ivfCtx.preserveSQLNulls && vecCtx.vecArgExpr == nil && ivfCtx.vecLitArg.GetLit() == nil {
+	if ivfCtx.ordinarySQL && vecCtx.vecArgExpr == nil && ivfCtx.vecLitArg.GetLit() == nil {
 		if ContainsVolatileFunction(ivfCtx.vecLitArg) || ContainsSequenceFunction(ivfCtx.vecLitArg) {
 			return nodeID, nil // A side-effecting query must not be evaluated in two branches.
 		}
 		runtimeQuery = ivfCtx.vecLitArg
 	}
-	if len(scanNode.BindingTags) > 0 {
-		filterCopy := DeepCopyExprList(scanNode.FilterList)
-		remaining := filterCopy
-		var distRange *plan.DistRange
-		if !ivfCtx.lossyEntries {
-			remaining, distRange = builder.getDistRangeFromFilters(
-				filterCopy, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg,
-				scanNode.BindingTags[0])
-		}
-		if filtersContainIndexedDistanceExpr(
-			remaining, scanNode.BindingTags[0], ivfCtx.partPos,
-			ivfCtx.origFuncName, ivfCtx.vecLitArg,
-		) {
-			if ivfCtx.isAutoMode && prepared == nil {
-				builder.forceAdaptiveVectorRegion(vecCtx)
-			}
-			return nodeID, nil
-		}
-		// The scalar selector invokes ANN once, with its one bound vector.
-		// An APPLY cannot demand the business PK domain from the reader.
-		// If a residual would reject rows after Top-K, keep the original
-		// scalar relation (including its cardinality and NULL semantics).
-		if ordinaryFilter && vecCtx.vecArgExpr != nil && vecCtx.providerNodeID >= 0 &&
-			builder.qry.Nodes[vecCtx.providerNodeID].NodeType == plan.Node_VECTOR_QUERY_SOURCE {
-			_, residual := splitFiltersByVectorIndexCoverage(remaining, scanNode, includeColumns, ivfCtx.partPos)
-			if !asyncIndex {
-				residual, _ = removeIvfCandidateImpliedNotNullFilter(residual, scanNode.BindingTags[0], ivfCtx.partPos)
-			}
-			if len(residual) > 0 {
-				return nodeID, nil
-			}
-		}
-		// An extracted comparison range already rejects NULL distances.
-		needsNullCandidates = ivfCtx.preserveSQLNulls && distRange == nil &&
-			(runtimeQuery != nil || !scanColumnProvenNonNull(scanNode, ivfCtx.partPos))
+	// An extracted range rejects NULL scores on either operand.
+	keepNulls := ivfCtx.ordinarySQL && distRange == nil
+	nullableSource := keepNulls && !scanColumnProvenNonNull(scanNode, ivfCtx.partPos)
+	needsNullCandidates := nullableSource || (keepNulls && runtimeQuery != nil)
+	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
+	if err != nil {
+		return nodeID, err
 	}
 	// A scalar selector enters its ANN branch only after it binds exactly one
 	// non-NULL vector. Other providers may produce no row; a base NULL scan
@@ -802,7 +773,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// An index allowed to ignore invalid vectors must not score those vectors
 	// in a full-table sort. Restrict its ranked domain to current non-NULL PKs
 	// before Top-K; the complementary scan keeps the eligible SQL NULL rows.
-	asyncNeedsDomain := asyncIndex && needsNullCandidates && !scanColumnProvenNonNull(scanNode, ivfCtx.partPos)
+	asyncNeedsDomain := asyncIndex && nullableSource
 	if asyncNeedsDomain {
 		badLimit, err := catalog.IndexParamMaxBadRecords(ivfCtx.metaDef.IndexAlgoParams)
 		if err != nil {
@@ -827,6 +798,51 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	if ivfCtx.isAutoMode && prepared == nil {
 		return builder.buildAdaptiveIvfTop(nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, ivfCtx)
 	}
+	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
+	if err != nil {
+		return nodeID, err
+	}
+	// Explicit POST can check the exact relation if its INCLUDE predicate leaves
+	// the initial page empty. Only this route needs the full INCLUDE split here.
+	if prepared == nil && len(includeColumns) > 0 && len(filters) > 0 && vectorRankMode(vecCtx) == "post" {
+		coveredFilters, _ := splitFiltersByVectorIndexCoverage(filters, scanNode, includeColumns, ivfCtx.partPos)
+		if hasVectorIndexIncludedColumnFilter(coveredFilters, scanNode, includeColumns) &&
+			builder.adaptiveVectorTopSupported(nodeID, vecCtx, true) {
+			return builder.buildAdaptiveIvfTopWithPolicy(
+				nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, ivfCtx, true)
+		}
+	}
+	includeAwareColumns := includeColumns
+	// The local POST candidate is annotated as explicit POST to prevent nested
+	// adaptive construction, but it still owns the AUTO resolution semantics.
+	// Preserve AUTO's include-aware index-only eligibility from the prepared
+	// context. A user-written explicit POST keeps its historical behavior; every
+	// other mode evaluates filters on INCLUDE columns in the index search.
+	preserveAutoInclude := prepared != nil && ivfCtx.isAutoMode
+	if vecCtx.rankOption != nil && !preserveAutoInclude {
+		switch vecCtx.rankOption.Mode {
+		case "", "pre", "iterative", "auto":
+		default:
+			includeAwareColumns = nil
+		}
+	}
+	typedPushdownFilters, remainingFilters := splitFiltersByVectorIndexCoverage(
+		filters, scanNode, includeAwareColumns, ivfCtx.partPos)
+	usePreFilter := ivfCtx.pushdownEnabled
+	var removedFilters []*plan.Expr
+	if !asyncIndex && len(remainingFilters) > 0 && (ivfCtx.ordinarySQL || !usePreFilter) {
+		remainingFilters, removedFilters = removeIvfCandidateImpliedNotNullFilter(
+			remainingFilters, scanTag, ivfCtx.partPos)
+	}
+	if ivfCtx.ordinarySQL && !ivfCtx.isAutoMode && len(remainingFilters) > 0 {
+		// APPLY evaluates the bound vector search without a required PK domain.
+		// Leave the original relation intact if it cannot qualify before Top-K.
+		if vecCtx.vecArgExpr != nil {
+			return nodeID, nil
+		}
+		usePreFilter = true
+	}
+
 	var nullScan *plan.Node
 	if needsNullCandidates {
 		// Capture the semantic filters before the index rewrite distributes them
@@ -857,90 +873,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		}
 	}
 
-	// Lossy entries can round or clip distinct source distances to the same
-	// score. Keep their distance predicates on the source scan; encoded scores
-	// still order bounded ANN candidates, but cannot decide exact SQL predicates.
-	newFilterList := scanNode.FilterList
-	var distRange *plan.DistRange
-	if !ivfCtx.lossyEntries {
-		newFilterList, distRange = builder.getDistRangeFromFilters(
-			newFilterList, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg,
-			scanNode.BindingTags[0])
+	// colRefCnt predates the rewrite. Drop references to predicates implied by
+	// the accepted index path so the remapper can prune the vector column.
+	if colRefCnt != nil && len(removedFilters) > 0 {
+		key := [2]int32{scanTag, ivfCtx.partPos}
+		colRefCnt[key] = max(0, colRefCnt[key]-len(removedFilters))
 	}
-	// An explicit POST query normally keeps its approximate, single-round
-	// behavior. When its predicate is covered by an INCLUDE column, however,
-	// an empty first-round page is ambiguous: the matching row may be in a
-	// later centroid. Build a subtree-local exact fallback for that narrow
-	// case. The prepared context prevents the POST candidate from recursively
-	// rebuilding the fallback while it is being materialized.
-	coveredFilters, _ := splitFiltersByVectorIndexCoverage(
-		newFilterList, scanNode, includeColumns, ivfCtx.partPos)
-	if prepared == nil && len(includeColumns) > 0 && vecCtx.rankOption != nil &&
-		vecCtx.rankOption.Mode == "post" && len(coveredFilters) > 0 &&
-		hasVectorIndexIncludedColumnFilter(coveredFilters, scanNode, includeColumns) &&
-		builder.adaptiveVectorTopSupported(nodeID, vecCtx, true) {
-		return builder.buildAdaptiveIvfTopWithPolicy(
-			nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, ivfCtx, true)
-	}
-	includeAwareColumns := includeColumns
-	// The local POST candidate is annotated as explicit POST to prevent nested
-	// adaptive construction, but it still owns the AUTO resolution semantics.
-	// Preserve AUTO's include-aware index-only eligibility from the prepared
-	// context. A user-written explicit POST keeps its historical behavior; every
-	// other mode evaluates filters on INCLUDE columns in the index search.
-	preserveAutoInclude := prepared != nil && ivfCtx.isAutoMode
-	if vecCtx.rankOption != nil && !preserveAutoInclude {
-		switch vecCtx.rankOption.Mode {
-		case "", "pre", "iterative", "auto":
-		default:
-			includeAwareColumns = nil
-		}
-	}
-	// Both maps exist only to decide (and populate) an index-only scan, which needs a
-	// projection that bounds every column a consumer can still read. Resolve that
-	// boundary once; a nil boundary means "unknown", and index-only stays off.
+
 	boundaryProj, boundaryChild := ivfIndexOnlyBoundary(projNode, childNode)
-	var requiredCols, projectedCols map[string]struct{}
-	if boundaryProj != nil {
-		requiredCols = collectRequiredColumns(boundaryProj, boundaryChild, scanNode, orderExpr, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
-		projectedCols = collectProjectedColumns(boundaryProj, boundaryChild, scanNode, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
-	}
-	coveragePushdown, _ := splitFiltersByVectorIndexCoverage(newFilterList, scanNode, includeAwareColumns, ivfCtx.partPos)
-	typedPushdownFilters := coveragePushdown
-	remainingFilters := make([]*plan.Expr, 0, len(newFilterList)-len(typedPushdownFilters))
-	pushdownSet := make(map[*plan.Expr]struct{}, len(typedPushdownFilters))
-	for _, expr := range typedPushdownFilters {
-		pushdownSet[expr] = struct{}{}
-	}
-	for _, expr := range newFilterList {
-		if _, ok := pushdownSet[expr]; ok {
-			continue
+	var projectedCols map[string]struct{}
+	canIndexOnly := false
+	if !vecCtx.hasMembership && !asyncNeedsDomain && len(remainingFilters) == 0 && boundaryProj != nil {
+		requiredCols := collectRequiredColumns(boundaryProj, boundaryChild, scanNode, orderExpr, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
+		canIndexOnly = canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns)
+		if canIndexOnly {
+			projectedCols = collectProjectedColumns(boundaryProj, boundaryChild, scanNode, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
 		}
-		remainingFilters = append(remainingFilters, expr)
-	}
-	usePreFilter := ivfCtx.pushdownEnabled
-	if !asyncIndex && !usePreFilter {
-		var removedFilters []*plan.Expr
-		remainingFilters, removedFilters = removeIvfCandidateImpliedNotNullFilter(
-			remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
-		// colRefCnt was computed before index rewrites. Keep it consistent with
-		// FilterList so the remapper can prune the wide vector column.
-		if colRefCnt != nil && len(removedFilters) > 0 {
-			key := [2]int32{scanNode.BindingTags[0], ivfCtx.partPos}
-			if count := colRefCnt[key]; count > len(removedFilters) {
-				colRefCnt[key] = count - len(removedFilters)
-			} else {
-				colRefCnt[key] = 0
-			}
-		}
-	}
-	canIndexOnly := !vecCtx.hasMembership && boundaryProj != nil &&
-		!asyncNeedsDomain && canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
-	// Ordinary WHERE qualifies business rows before ranking. The default
-	// single-round POST budget cannot fill the page when its entire prefix
-	// fails a residual predicate; bind the eligible PKs to the scan instead.
-	if ivfCtx.preserveSQLNulls && !ivfCtx.isAutoMode && vecCtx.vecArgExpr == nil && len(remainingFilters) > 0 {
-		usePreFilter = true
 	}
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
 	if canIndexOnly {
@@ -1323,7 +1271,7 @@ func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 			if err != nil || prepared == nil {
 				return root, err
 			}
-			prepared.preserveSQLNulls = autoCtx.preserveSQLNulls
+			prepared.ordinarySQL = autoCtx.ordinarySQL
 			return builder.applyIndicesForSortUsingIvfflatWithContext(root, preCtx, multiTableIndex, colRefCnt, preMap, prepared)
 		},
 	}, fallbackOnEmpty)

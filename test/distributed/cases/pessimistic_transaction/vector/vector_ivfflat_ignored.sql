@@ -91,6 +91,12 @@ set @ignored_query = '[5,6]';
 -- @sortkey:0
 execute ignored_topk using @ignored_query;
 deallocate prepare ignored_topk;
+-- The base row is already NULL in this transaction, while IVF still has its old entry.
+begin;
+update c set v = null where a = 2;
+-- @sortkey:0
+select a from c order by l2_distance(v, '[1,2]') limit 4;
+rollback;
 -- The overflow is still visible when exact ranking does evaluate that row.
 select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
 -- one row more than the limit stops the sync

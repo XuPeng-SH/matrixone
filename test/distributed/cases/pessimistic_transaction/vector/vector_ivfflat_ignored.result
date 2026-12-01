@@ -123,6 +123,14 @@ execute ignored_topk using @ignored_query;
 2  𝄀
 1
 deallocate prepare ignored_topk;
+begin;
+update c set v = null where a = 2;
+select a from c order by l2_distance(v, '[1,2]') limit 4;
+➤ a[4,32,0]  𝄀
+2  𝄀
+1  𝄀
+4
+rollback;
 select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
 internal error: l2 distance: vector magnitude is too large, the result overflows the element domain
 insert into c values (6,'u','[1e250,2]'),(7,'s','[1e260,2]');
