@@ -1687,102 +1687,38 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 	return nil
 }
 
-// ReleasedChildOnlyCtasSource retains the released immediate-child CTAS
-// compatibility for a parenthesized source with two literal LIMIT counts.
-// When offsets are absent or literal zero and there are no other
-// wrapper-owned clauses, their composition is the smaller count.
-// Preserve the child's own clauses and lexical scope, and leave all other
-// wrappers intact for ordinary clause-owner validation.
-// Inference, follow-up INSERT and privilege re-planning must all select
-// this boundary exactly once, on their own private source copies.
-func ReleasedChildOnlyCtasSource(stmt *tree.Select) *tree.Select {
-	if stmt == nil {
-		return nil
+// DeepCopyCTASSource gives schema inference, authorization and the follow-up
+// INSERT the same query boundaries without changing the user's AST.
+func DeepCopyCTASSource(source *tree.Select) *tree.Select {
+	stmt := DeepCopySelect(source)
+	if body := selectTreePreservingWith(stmt); body != nil && body.With != nil {
+		// bindSelect already composes pages around a WITH in its own scope.
+		return stmt
 	}
-	if sel, ok := stmt.Select.(*tree.ParenSelect); ok && sel.Select != nil && stmt.With == nil {
-		if outerCount, innerCount, ok := releasedCtasWrapperOwnedLiteralLimits(stmt, sel.Select); ok {
-			if outerCount >= innerCount {
-				return sel.Select
-			}
-			// Keep the tighter count without mutating either authored owner.
-			composed := *sel.Select
-			limit := *stmt.Limit
-			composed.Limit = &limit
-			return &composed
+
+	// The ordinary binder flattens grouping parentheses. Give each inner
+	// LIMIT below another LIMIT its own query block so the optimizer can
+	// compose the pages when safe. A single LIMIT keeps its original scope,
+	// including ORDER BY references to unprojected columns.
+	hasOuterLimit := false
+	for page := stmt; page != nil; {
+		paren, ok := page.Select.(*tree.ParenSelect)
+		if !ok || paren.Select == nil || page.IsPerform || page.DeprecatedInto ||
+			page.RewriteOption != nil || page.RankOption != nil || page.Ep != nil ||
+			len(page.IntoVars) > 0 || page.TimeWindow != nil || page.SelectLockInfo != nil {
+			break
 		}
+		hasOuterLimit = hasOuterLimit || page.Limit != nil
+		if hasOuterLimit && paren.Select.Limit != nil {
+			child := tree.NewAliasedTableExpr(tree.NewParenTableExpr(paren.Select), "__mo_ctas_page", nil)
+			page.Select = &tree.SelectClause{
+				Exprs: tree.SelectExprs{{Expr: tree.UnqualifiedStar{}}},
+				From:  tree.NewFrom(tree.TableExprs{child}),
+			}
+		}
+		page = paren.Select
 	}
 	return stmt
-}
-
-// releasedCtasWrapperOwnedLiteralLimits recognizes only the immediate pair
-// of literal integer caps with absent or literal-zero offsets and no other
-// outer-owned clause. Parameterized/nonliteral counts or offsets, nonzero
-// offsets, and other wrapper clauses retain the complete source and its
-// ordinary clause-owner validation.
-func releasedCtasWrapperOwnedLiteralLimits(wrapper *tree.Select, child *tree.Select) (uint64, uint64, bool) {
-	if wrapper.IsPerform || wrapper.DeprecatedInto ||
-		wrapper.RewriteOption != nil || wrapper.RankOption != nil ||
-		wrapper.Ep != nil || len(wrapper.IntoVars) > 0 || wrapper.SelectLockInfo != nil ||
-		len(wrapper.OrderBy) > 0 || wrapper.TimeWindow != nil {
-		return 0, 0, false
-	}
-	outerCount, ok := releasedCtasLiteralLimitCount(wrapper.Limit)
-	if !ok {
-		return 0, 0, false
-	}
-	innerCount, ok := releasedCtasLiteralLimitCount(child.Limit)
-	if !ok {
-		return 0, 0, false
-	}
-	return outerCount, innerCount, true
-}
-
-// releasedCtasLiteralLimitCount extracts a literal integer cap only when
-// its offset is absent or is itself the literal integer zero (equivalent
-// to no offset). All other offsets retain ordinary clause-owner validation.
-func releasedCtasLiteralLimitCount(clause *tree.Limit) (uint64, bool) {
-	if clause == nil {
-		return 0, false
-	}
-	if clause.Offset != nil {
-		offset, ok := releasedCtasNonnegativeLiteralInteger(clause.Offset)
-		if !ok || offset != 0 {
-			return 0, false
-		}
-	}
-	return releasedCtasNonnegativeLiteralInteger(clause.Count)
-}
-
-// Only transparent grouping parens around a nonnegative integer literal
-// qualify. Do not fold expressions or evaluate parameters here.
-func releasedCtasNonnegativeLiteralInteger(count tree.Expr) (uint64, bool) {
-	for {
-		if paren, ok := count.(*tree.ParenExpr); ok {
-			count = paren.Expr
-			continue
-		}
-		break
-	}
-	num, ok := count.(*tree.NumVal)
-	if !ok || num.Negative() {
-		return 0, false
-	}
-	switch num.ValType {
-	case tree.P_int64:
-		v, isInt := num.Int64()
-		if !isInt || v < 0 {
-			return 0, false
-		}
-		return uint64(v), true
-	case tree.P_uint64:
-		v, isUint := num.Uint64()
-		if !isUint {
-			return 0, false
-		}
-		return v, true
-	default:
-		return 0, false
-	}
 }
 
 func genAsSelectCols(
@@ -1805,14 +1741,6 @@ func genAsSelectCols(
 		bindCtx.ctasExecutionProtocolRequirement = &executionProtocol
 	}
 
-	// The complete CTAS source select carries any enclosing WITH and wrapper
-	// clauses; peeling the paren body would drop the source's own lexical
-	// scope and expose a same-name physical table instead of the declared CTE.
-	// The merge-base child-only boundary is selected exactly once by the
-	// caller: buildCreateTable normalizes its private source before this call
-	// (and the frontend privilege re-plan normalizes its own copy the same
-	// way). genAsSelectCols must not peel again - a nested paren body keeps
-	// its immediate middle wrapper in inference, matching fresh main.
 	if rootId, err = builder.bindSelect(stmt, bindCtx, true); err != nil {
 		return nil, nil, 0, err
 	}
@@ -3331,15 +3259,8 @@ func buildCreateTable(
 	var asSelectCols []*ColDef
 	var asSelectQuery *Query
 	if stmt.IsAsSelect {
-		// Binding qualifies and rewrites SELECT nodes in place. Keep the caller's
-		// source intact for admission retries and prepared execution, while using
-		// the same private source for inferred columns and the follow-up INSERT.
-		// Select the CTAS compatibility boundary exactly once, composing
-		// eligible literal caps on the immediate child. Inference and the
-		// follow-up INSERT use the same effective source, as does the frontend
-		// privilege re-plan on its own copy. genAsSelectCols must not peel again.
 		private := *stmt
-		private.AsSource = ReleasedChildOnlyCtasSource(DeepCopySelect(stmt.AsSource))
+		private.AsSource = DeepCopyCTASSource(stmt.AsSource)
 		stmt = &private
 		explicitTargetColumns := make(map[string]struct{})
 		for _, item := range stmt.Defs {
