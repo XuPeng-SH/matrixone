@@ -31,6 +31,12 @@ select p.id,
     p.w in (select row_number() over(order by v) from vals where v>p.k limit 0) as empty_page
 from probes p where p.id in (3,5,6) order by p.id;
 
+-- A missing explicit group gives a NULL scalar, including COUNT used only in HAVING.
+select p.id,
+    (select row_number() over() from vals where g=p.k group by g having count(*)>1) as rn,
+    (select count(*) from vals where g=p.k group by g) as grouped_count
+from probes p order by p.id;
+
 -- Inlining the function references one bound subquery twice.
 create function window_hit(x bool) returns int language sql as 'case when $1 then 1 when not $1 then 0 else 2 end';
 select p.id, window_hit(p.w in (select row_number() over(order by v) from vals where v>p.k)) as hit

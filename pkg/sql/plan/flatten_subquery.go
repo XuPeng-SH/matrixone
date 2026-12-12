@@ -1022,9 +1022,10 @@ func (builder *QueryBuilder) flattenSubquery(
 		var rewriteCount bool
 		var groupedMarker *plan.Expr
 
-		// Preserve the legacy COUNT fallback for plan shapes that cannot use the
-		// more precise empty-input projection reconstruction below.
-		if !partitionedSet && len(joinPreds) > 0 && (!hasScalarPagination || len(subCtx.groups) == 0) &&
+		// Only an implicit group produces COUNT = 0 on empty input.
+		// A missing explicit group gives a NULL scalar, even if COUNT
+		// appears in HAVING and the projection is a window result.
+		if !partitionedSet && len(joinPreds) > 0 && len(subCtx.groups) == 0 &&
 			!mayDiscardScalarRow && builder.findAggrCount(subCtx.aggregates) {
 			rewriteCount = true
 		}
