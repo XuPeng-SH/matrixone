@@ -10496,8 +10496,8 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
-	sourcePlan, err := buildPlan(ctx, ses, compilerContext,
-		plan2.DeepCopyCTASSource(st.AsSource))
+	source, _ := plan2.DeepCopyCTASSource(st.AsSource)
+	sourcePlan, err := buildPlan(ctx, ses, compilerContext, source)
 	if err != nil {
 		return false, stats, err
 	}

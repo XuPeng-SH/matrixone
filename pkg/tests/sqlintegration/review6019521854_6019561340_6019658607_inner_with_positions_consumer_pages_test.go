@@ -837,12 +837,16 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 			{"(select a from src limit 1) order by src.b desc", "", "2"},
 			{"(select a from src order by a limit 3) order by a desc limit 1", "", "3"},
 			{"(select a from src order by a limit 3) limit 1 offset 1", "", "2"},
+			// A final sort must not change which two rows the middle page selected.
+			{"((select a from src order by a limit 3) limit 2) order by a desc", "", "1,2"},
+			{"((select a from src order by a limit 4) order by a desc limit 2) order by a", "", "3,4"},
 			{"(select a from src order by a limit 2 offset 1) limit 2 offset 1", "", "3"},
 			{"(select a from src order by a limit 2) limit 1 offset 2", "", ""},
 			{"(select a from src order by a limit 3) limit ?", "@one", "1"},
 			{"(select a from src order by a limit ?) limit ?", "@two,@four", "1,2"},
 			{"(select a from src order by a limit ? offset ?) limit ? offset ?", "@four,@one,@two,@one", "3,4"},
 			{"(select a from src order by a limit ?,?) limit ?,?", "@one,@four,@one,@two", "3,4"},
+			{"select a from src order by a limit (?+0), (?+0)", "@one,@four", "2,3,4,5"},
 		} {
 			query := "create table dst as " + tc.source
 			checkRows := func() {
@@ -886,6 +890,10 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select a from "+tc.table+" where b = 42").Scan(&got))
 			require.Equal(t, tc.want, got, tc.table)
 		}
+
+		// A generated star must not silently drop a reserved output name.
+		_, e = conn.ExecContext(ctx, "create table invalid_dst as (select 1 as __mo_filepath, 2 as a limit 1) limit 1")
+		require.ErrorContains(t, e, "reserved for external table scans")
 
 		// A failed execution leaves no target and the statement can be reused.
 		exec("prepare retry_page from 'create table retry_dst as (select a from src order by a limit 3) limit ?'")

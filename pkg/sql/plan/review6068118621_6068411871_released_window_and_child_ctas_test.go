@@ -103,7 +103,8 @@ func TestCTASPageInferencePreservesSource(t *testing.T) {
 		source := stmt.(*tree.CreateTable).AsSource
 		before := tree.String(source, dialect.MYSQL)
 		for _, prepared := range []bool{false, true} {
-			cols, _, _, err := genAsSelectCols(ctx, ctx.GetContext(), DeepCopyCTASSource(source), prepared, nil)
+			private, pages := DeepCopyCTASSource(source)
+			cols, _, _, err := genAsSelectCols(ctx, ctx.GetContext(), private, pages, prepared, nil)
 			require.NoErrorf(t, err, "%s, prepared=%v", query, prepared)
 			require.Len(t, cols, 1)
 			require.Equal(t, "a", cols[0].Name)

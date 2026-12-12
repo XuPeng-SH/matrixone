@@ -1687,45 +1687,55 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 	return nil
 }
 
-// DeepCopyCTASSource gives schema inference, authorization and the follow-up
-// INSERT the same query boundaries without changing the user's AST.
-func DeepCopyCTASSource(source *tree.Select) *tree.Select {
+// DeepCopyCTASSource prepares a private source for inference, the follow-up
+// INSERT and privilege planning. The returned pages identify only generated
+// projections, so inference can preserve the original output slots and defaults.
+func DeepCopyCTASSource(source *tree.Select) (*tree.Select, []*tree.Select) {
 	stmt := DeepCopySelect(source)
-	if body := selectTreePreservingWith(stmt); body != nil && body.With != nil {
-		// bindSelect already composes pages around a WITH in its own scope.
-		return stmt
-	}
-
-	// The ordinary binder flattens grouping parentheses. Give each inner
-	// LIMIT below another LIMIT its own query block so the optimizer can
-	// compose the pages when safe. A single LIMIT keeps its original scope,
-	// including ORDER BY references to unprojected columns.
-	hasOuterLimit := false
+	var pages []*tree.Select
+	limits, outerPages := 0, 0
 	for page := stmt; page != nil; {
+		if page.Limit != nil {
+			limits++
+			outerPages = len(pages)
+		}
 		paren, ok := page.Select.(*tree.ParenSelect)
-		if !ok || paren.Select == nil || page.IsPerform || page.DeprecatedInto ||
-			page.RewriteOption != nil || page.RankOption != nil || page.Ep != nil ||
-			len(page.IntoVars) > 0 || page.TimeWindow != nil || page.SelectLockInfo != nil {
+		if !ok || paren.Select == nil {
 			break
 		}
-		hasOuterLimit = hasOuterLimit || page.Limit != nil
-		if hasOuterLimit && paren.Select.Limit != nil {
-			child := tree.NewAliasedTableExpr(tree.NewParenTableExpr(paren.Select), "__mo_ctas_page", nil)
-			child.As.CTASPage = true
-			page.Select = &tree.SelectClause{
-				Exprs: tree.SelectExprs{{Expr: tree.UnqualifiedStar{}}},
-				From:  tree.NewFrom(tree.TableExprs{child}),
-			}
+		if page.IsPerform || page.DeprecatedInto || page.RewriteOption != nil ||
+			page.RankOption != nil || page.Ep != nil || len(page.IntoVars) > 0 ||
+			page.TimeWindow != nil || page.SelectLockInfo != nil {
+			return stmt, nil
+		}
+		if page.Limit != nil || len(page.OrderBy) > 0 {
+			pages = append(pages, page)
 		}
 		page = paren.Select
 	}
-	return stmt
+	// A single page shares its source scope, including unprojected sort
+	// keys. With multiple limits, an ORDER BY above a completed page must
+	// sort its output, never change which rows that page selected.
+	if limits < 2 {
+		return stmt, nil
+	}
+	pages = pages[:outerPages]
+	for _, page := range pages {
+		inner := page.Select.(*tree.ParenSelect).Select
+		child := tree.NewAliasedTableExpr(tree.NewParenTableExpr(inner), "__mo_ctas_page", nil)
+		page.Select = &tree.SelectClause{
+			Exprs: tree.SelectExprs{{Expr: tree.UnqualifiedStar{}}},
+			From:  tree.NewFrom(tree.TableExprs{child}),
+		}
+	}
+	return stmt, pages
 }
 
 func genAsSelectCols(
 	ctx CompilerContext,
 	storageCtx context.Context,
 	stmt *tree.Select,
+	pages []*tree.Select,
 	isPrepareStmt bool,
 	explicitTargetColumns map[string]struct{},
 ) ([]*ColDef, *Query, int64, error) {
@@ -1733,6 +1743,7 @@ func genAsSelectCols(
 	var rootId int32
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
 	builder.zeroScalarPolicy = zeroScalarRetainOnly
+	defer builder.registerSyntheticPages(pages)()
 	bindCtx := NewBindContext(builder, nil)
 	if IsSnapshotValid(ctx.GetSnapshot()) {
 		bindCtx.snapshot = ctx.GetSnapshot()
@@ -3261,7 +3272,8 @@ func buildCreateTable(
 	var asSelectQuery *Query
 	if stmt.IsAsSelect {
 		private := *stmt
-		private.AsSource = DeepCopyCTASSource(stmt.AsSource)
+		var pages []*tree.Select
+		private.AsSource, pages = DeepCopyCTASSource(stmt.AsSource)
 		stmt = &private
 		explicitTargetColumns := make(map[string]struct{})
 		for _, item := range stmt.Defs {
@@ -3271,7 +3283,7 @@ func buildCreateTable(
 		}
 		storageCtx := withRuneRemap(ctx, createTable.Database, createsExternalTable(stmt))
 		if asSelectCols, asSelectQuery, createTable.CtasExecutionProtocolVersion, err = genAsSelectCols(
-			ctx, storageCtx, stmt.AsSource, isPrepareStmt, explicitTargetColumns,
+			ctx, storageCtx, stmt.AsSource, pages, isPrepareStmt, explicitTargetColumns,
 		); err != nil {
 			return nil, err
 		}
@@ -3778,6 +3790,17 @@ func validatePersistedTableIdentifiers(ctx context.Context, tableDef *plan.Table
 	return nil
 }
 
+// Explicit and SELECT-inferred columns share the target table's namespace.
+func validateCreateColumnName(ctx context.Context, name, original string) error {
+	if catalog.IsReservedExternalColName(name) {
+		return moerr.NewInvalidInputf(ctx, "column name %s is reserved for external table scans", original)
+	}
+	if !checkTableColumnNameValid(name) {
+		return moerr.NewInvalidInputf(ctx, "table column name '%s' is illegal and conflicts with internal keyword", original)
+	}
+	return nil
+}
+
 func validateUniquePersistedTableColumns(ctx context.Context, tableDef *plan.TableDef) error {
 	if tableDef == nil {
 		return nil
@@ -4084,13 +4107,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			colName := def.Name.ColName()
 			// only used in error message and ColDef.OriginName
 			colNameOrigin := def.Name.ColNameOrigin()
-			// __mo_filepath / __mo_query are the synthetic hidden columns of
-			// external scans and are hidden BY NAME in star expansion and the
-			// external readers; a real column with either name would silently
-			// disappear from SELECT * or shadow the synthetic value.
-			if catalog.IsReservedExternalColName(colName) {
-				return moerr.NewInvalidInputf(ctx.GetContext(),
-					"column name %s is reserved for external table scans", colNameOrigin)
+			if err := validateCreateColumnName(ctx.GetContext(), colName, colNameOrigin); err != nil {
+				return err
 			}
 			for _, attr := range def.Attributes {
 				switch attribute := attr.(type) {
@@ -4319,10 +4337,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				}
 			}
 
-			if !checkTableColumnNameValid(colName) {
-				return moerr.NewInvalidInputf(ctx.GetContext(), "table column name '%s' is illegal and conflicts with internal keyword", colNameOrigin)
-			}
-
 			colType.AutoIncr = auto_incr
 			col := &ColDef{
 				Name:         colName,
@@ -4547,16 +4561,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	if stmt.IsAsSelect {
 		// add as select cols
 		for _, col := range asSelectCols {
-			if !checkTableColumnNameValid(col.Name) {
-				colName := col.OriginName
-				if colName == "" {
-					colName = col.Name
-				}
-				return moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"table column name '%s' is illegal and conflicts with internal keyword",
-					colName,
-				)
+			if err := validateCreateColumnName(ctx.GetContext(), col.Name, col.GetOriginCaseName()); err != nil {
+				return err
 			}
 			colMap[col.Name] = col
 			createTable.TableDef.Cols = append(createTable.TableDef.Cols, col)

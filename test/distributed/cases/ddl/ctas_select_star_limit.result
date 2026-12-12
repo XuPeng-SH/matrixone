@@ -28,7 +28,7 @@ a  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 b  ¦  varchar(8)  ¦  YES  ¦    ¦  null  ¦    ¦  
 create table page_src (a int default 7, b int);
 insert into page_src values (5,50),(3,30),(4,40),(1,10),(2,20),(6,60);
-create table direct_page as (select a, b from page_src order by a limit 3 offset 1) order by a desc limit 2;
+create table direct_page as with pick as (select 2 as lo) ((select a, b from page_src where a >= (select lo from pick) order by a limit 3 offset 1) limit 2) order by a desc;
 insert into direct_page (b) values (99);
 select a, b from direct_page order by b;
 ➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
@@ -45,6 +45,10 @@ select a, b from prepared_page order by b;
 2  ¦  20  𝄀
 3  ¦  30  𝄀
 7  ¦  99
+create table dst_reserved as (select 1 as __mo_filepath, 2 as a limit 1) limit 1;
+invalid input: column name __mo_filepath is reserved for external table scans
+show tables like 'dst_reserved';
+➤ Tables_in_ctas_select_star_limit[12,5000,0]
 create table dst_missing as select * from missing_src limit 0;
 SQL parser error: table "missing_src" does not exist
 show tables like 'dst_missing';
