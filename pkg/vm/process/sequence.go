@@ -57,6 +57,12 @@ func (proc *Process) InitSeq(current map[uint64]string, last string) {
 // AcquireSequence serializes a complete sequence operation among sibling
 // pipelines. The caller must release the returned permit exactly once.
 func (proc *Process) AcquireSequence(ctx context.Context) (func(), error) {
+	if proc.holdsSequenceGate {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return func() {}, nil
+	}
 	s := proc.Sequence()
 	if ctx == nil {
 		ctx = context.Background()
@@ -132,4 +138,19 @@ func (s *SequenceState) DeletedKeys() []uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return slices.Clone(s.deleted)
+}
+
+// WithSequenceGate keeps sibling pipelines from changing the sequence state
+// between a row's writes and reads. Only the synchronous callback may use
+// child. Its own children still acquire the gate normally.
+func (proc *Process) WithSequenceGate(eval func(child *Process) error) error {
+	release, err := proc.AcquireSequence(proc.Ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	child := proc.NewNoContextChildProc(0)
+	child.Ctx, child.Cancel = proc.Ctx, proc.Cancel
+	child.holdsSequenceGate = true
+	return eval(child)
 }
