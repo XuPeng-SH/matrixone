@@ -822,7 +822,7 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 			_, err := conn.ExecContext(ctx, query)
 			require.NoError(t, err, query)
 		}
-		exec("create table src(a int, b int)")
+		exec("create table src(a int default 7, b int)")
 		exec("insert into src values (5,1),(3,2),(4,3),(1,4),(2,5)")
 		exec("set @one=1, @two=2, @four=4, @neg=-1")
 
@@ -864,6 +864,27 @@ func TestReview6068PreparedChildOnlyCtasRealRoute(t *testing.T) {
 			exec(run)
 			exec("deallocate prepare page")
 			checkRows()
+		}
+
+		// Only the internal pagination layers forward the source default.
+		// A user-written derived table can even have the same alias.
+		exec("create table direct_dst as (select a, b from src limit 1) limit 1")
+		exec("prepare page from 'create table prepared_dst as ((select a, b from src limit ?, ?) limit ?) limit 1'")
+		exec("execute page using @one, @four, @two")
+		exec("deallocate prepare page")
+		exec("create table derived_dst as (select * from (select a, b from src) as __mo_ctas_page limit 1) limit 1")
+		for _, tc := range []struct {
+			table string
+			want  sql.NullInt64
+		}{
+			{"direct_dst", sql.NullInt64{Int64: 7, Valid: true}},
+			{"prepared_dst", sql.NullInt64{Int64: 7, Valid: true}},
+			{"derived_dst", sql.NullInt64{}},
+		} {
+			exec("insert into " + tc.table + " (b) values (42)")
+			var got sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select a from "+tc.table+" where b = 42").Scan(&got))
+			require.Equal(t, tc.want, got, tc.table)
 		}
 
 		// A failed execution leaves no target and the statement can be reused.

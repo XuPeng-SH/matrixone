@@ -18618,7 +18618,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				outputColumnProvenance[i].IntegerPrecisionID = id
 			}
 
-			if outputColumnProvenance[i].CTASDefaultPolicy == CTASDefaultInheritSource {
+			// A generated page only restricts rows. Keep the child's default
+			// policy, including any earlier user-derived table boundary.
+			if !alias.CTASPage && outputColumnProvenance[i].CTASDefaultPolicy == CTASDefaultInheritSource {
 				outputColumnProvenance[i].CTASDefaultPolicy = CTASDefaultNone
 			}
 			name := table + "." + cols[i]

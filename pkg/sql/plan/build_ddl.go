@@ -1711,6 +1711,7 @@ func DeepCopyCTASSource(source *tree.Select) *tree.Select {
 		hasOuterLimit = hasOuterLimit || page.Limit != nil
 		if hasOuterLimit && paren.Select.Limit != nil {
 			child := tree.NewAliasedTableExpr(tree.NewParenTableExpr(paren.Select), "__mo_ctas_page", nil)
+			child.As.CTASPage = true
 			page.Select = &tree.SelectClause{
 				Exprs: tree.SelectExprs{{Expr: tree.UnqualifiedStar{}}},
 				From:  tree.NewFrom(tree.TableExprs{child}),

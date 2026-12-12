@@ -1859,6 +1859,9 @@ type AliasClause struct {
 	NodeFormatter
 	Alias Identifier
 	Cols  IdentifierList
+	// CTASPage marks a derived table introduced solely for CTAS pagination.
+	// Only the planner sets it, so a user alias cannot opt in.
+	CTASPage bool
 }
 
 func (node *AliasClause) Format(ctx *FmtCtx) {
