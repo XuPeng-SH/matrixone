@@ -1416,7 +1416,9 @@ func (builder *QueryBuilder) completeCorrelatedSetAggregate(id int32, groupKey *
 	node.BindingTags[1] = newTag
 	builder.tag2NodeID[newTag] = id
 	domainID, domainKey := domain()
-	on, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{domainKey, groupKey})
+	// The join and the projection above it remap column references
+	// independently. Keep their copies of the parameter key separate.
+	on, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{DeepCopyExpr(domainKey), groupKey})
 	if err != nil {
 		return 0, nil, err
 	}
