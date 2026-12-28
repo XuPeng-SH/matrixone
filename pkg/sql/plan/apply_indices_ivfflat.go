@@ -1933,6 +1933,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	//   no pre-filter: JOIN(scanNode, ivf_search)
 	//   pre-filter:    JOIN(scanNode, JOIN(ivf_search, secondScan))
 	var joinRootID int32
+	projectsScore := scorePredicate == nil && projectsIvfOrderScore(projNode, childNode, orderExpr)
+	var preFiltersScore bool
 
 	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
 	if !pushdownEnabled {
@@ -1955,6 +1957,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 					producerFilters = append(producerFilters, filter)
 				}
 			}
+		}
+		// Match before the copied producer rebinds its columns.
+		if projectsScore && vecCtx.rankOption.GetMode() == "pre" {
+			preFiltersScore = ivfPreFiltersL2Score(ivfCtx, producerFilters)
 		}
 		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, producerFilters)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
@@ -2293,8 +2299,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
 	needsSQLScore := scorePredicate != nil
-	if !needsSQLScore && projectsIvfOrderScore(projNode, childNode, orderExpr) {
-		needsSQLScore = f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
+	if projectsScore {
+		// Keep the raw rank key, but expose the same F32 distance as the
+		// source WHERE regardless of where the bound was evaluated.
+		sourceScore := ordinaryOrder || tblCfg.CoveredScalar != nil || preFiltersScore
+		needsSQLScore = f64 || (sourceScore && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
 	}
 	if needsSQLScore {
 		// The F64 conversion stays in the final projection: POST filters
@@ -2461,6 +2470,40 @@ func ivfPostNeedsRawScore(ivf *ivfIndexContext) bool {
 	// F64 input and affine rescaling can collapse distinct scores.
 	return entryType == types.T_array_int8 || entryType == types.T_array_uint8 ||
 		ivf.origFuncName == metric.DistFn_L2Distance && entryType != types.T_array_float32
+}
+
+// A bound evaluated on the PRE producer uses SQL distance even when it
+// cannot become a reader range. Match either argument order without changing
+// the predicate or making a new shape eligible for range pushdown.
+func ivfPreFiltersL2Score(ivf *ivfIndexContext, filters []*plan.Expr) bool {
+	if ivf.origFuncName != metric.DistFn_L2Distance {
+		return false
+	}
+	query := ivf.vecLitArg.GetLit().GetVecVal()
+	if query == "" {
+		return false
+	}
+	tag := ivf.vecCtx.scanNode.BindingTags[0]
+	for _, filter := range filters {
+		cmp := filter.GetF()
+		if len(cmp.GetArgs()) != 2 || cmp.Func == nil || !isRangeOp(cmp) {
+			continue
+		}
+		for _, operand := range cmp.Args {
+			dist := operand.GetF()
+			if len(dist.GetArgs()) != 2 || dist.GetFunc().GetObjName() != ivf.origFuncName {
+				continue
+			}
+			col, probe := dist.Args[0], dist.Args[1]
+			if col.GetCol() == nil {
+				col, probe = probe, col
+			}
+			if exprIsCol(col, tag, ivf.partPos) && probe.GetLit().GetVecVal() == query {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
