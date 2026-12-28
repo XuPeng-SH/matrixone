@@ -6454,7 +6454,21 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		}
 	}
 
+	originalFamily := returnType.Oid
 	refineDecimalRoundingReturnType(ctx, name, args, argsType, &returnType, builder)
+	if returnType.Oid != originalFamily {
+		// Decimal rounding overloads read and write the same physical family.
+		// Bind the existing wider overload with a lossless, same-scale cast.
+		wider, err := function.GetFunctionByName(ctx, name, []types.Type{returnType, types.T_int64.ToType()})
+		if err != nil {
+			return nil, err
+		}
+		args[0], err = makePlan2CastExpr(ctx, args[0], makePlan2Type(&returnType))
+		if err != nil {
+			return nil, err
+		}
+		funcID = wider.GetEncodedOverloadID()
+	}
 
 	// return new expr
 	Typ := makePlan2Type(&returnType)
@@ -6490,9 +6504,8 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	return expr, nil
 }
 
-// refineDecimalRoundingReturnType derives metadata from the input domain and a
-// constant digits argument. Keep the physical decimal family and its overload
-// so the plan remains executable across a rolling upgrade.
+// refineDecimalRoundingReturnType derives the result domain from the input
+// and the digits expression. A bound parameter needs one type for every execution.
 func refineDecimalRoundingReturnType(
 	ctx context.Context,
 	name string,
@@ -6532,10 +6545,24 @@ func refineDecimalRoundingReturnType(
 			return
 		}
 		if !ok {
-			// Runtime or non-constant digits retain the input scale and
-			// reserve room for a carry within the decimal family.
 			if directed {
 				returnType.Width = maxPrecision
+				// A negative position can produce a power of ten anywhere in
+				// the literal's integer domain. Keep that many integer digits
+				// alongside the original scale for positive positions. For
+				// example, DECIMAL(16,15) needs 18+15 digits, not 18 total.
+				if input.Scale > 0 && containsDynamicParam(args[1]) {
+					width := maxPrecision + input.Scale
+					switch input.Oid {
+					case types.T_decimal64:
+						*returnType = types.New(types.T_decimal128, width, input.Scale)
+					case types.T_decimal128:
+						*returnType = types.New(types.T_decimal256, width, input.Scale)
+					case types.T_decimal256:
+						// Already the widest family. Preserve its existing range checks.
+						return
+					}
+				}
 			} else if name == "round" {
 				returnType.Width = min(inputWidth+1, maxPrecision)
 			}
