@@ -38,6 +38,8 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 		fn           string
 		baseRow      bool
 		rankMode     string
+		boundProbe   string
+		reversed     bool
 		idOnly       bool
 		protocol     int64
 		wantFallback bool
@@ -51,6 +53,11 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 		{name: "float16 entries", params: `,"quantization":"float16"`, wantRawRank: true},
 		{name: "asynchronous entries", params: `,"async":"true"`},
 		{name: "explicit rank", rankMode: "post"},
+		{name: "PRE bound on ranked probe", rankMode: "pre", boundProbe: "[1,1,1]", wantRounded: true},
+		{name: "PRE reversed bound", rankMode: "pre", boundProbe: "[1,1,1]", reversed: true, wantRounded: true},
+		{name: "PRE bound on another probe", rankMode: "pre", boundProbe: "[1,1,2]"},
+		{name: "PRE lossy entries", rankMode: "pre", boundProbe: "[1,1,1]", params: `,"quantization":"float16"`},
+		{name: "PRE ID only", rankMode: "pre", boundProbe: "[1,1,1]", idOnly: true},
 		{name: "force keeps relational sort", rankMode: "force", wantFallback: true},
 		{name: "ID only", idOnly: true},
 		{name: "float64 ID only", vectorType: types.T_array_float64, idOnly: true, wantRawRank: true},
@@ -105,6 +112,19 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, GetColExpr(scan.TableDef.Cols[4].Typ, scan.BindingTags[0], 4))
 			}
 
+			if tc.boundProbe != "" {
+				dist := DeepCopyExpr(score)
+				dist.GetF().Args[1].GetLit().Value = &pb.Literal_VecVal{VecVal: tc.boundProbe}
+				param := &pb.Expr{Typ: score.Typ, Expr: &pb.Expr_P{P: &pb.ParamRef{Pos: 0}}}
+				args := []*pb.Expr{dist, param}
+				if tc.reversed {
+					args[0], args[1] = args[1], args[0]
+				}
+				pred, err := BindFuncExprImplByPlanExpr(t.Context(), "<=", args)
+				require.NoError(t, err)
+				scan.FilterList = []*pb.Expr{pred}
+			}
+
 			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
 			require.NoError(t, err)
 			if tc.wantFallback {
@@ -117,7 +137,7 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 			search := findIvfTableFunctionNode(builder, sort.NodeId)
 			require.NotNil(t, search)
 			input := builder.qry.Nodes[sort.Children[0]]
-			if tc.baseRow {
+			if tc.baseRow || tc.boundProbe != "" {
 				require.Equal(t, pb.Node_JOIN, input.NodeType)
 			} else {
 				require.Equal(t, pb.Node_FUNCTION_SCAN, input.NodeType)
@@ -131,10 +151,17 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 				require.Equal(t, "__mo_ivf_raw_score", raw.Name)
 				rankColumn = GetColExpr(raw.Typ, tag, int32(rawPos))
 			}
-			require.Len(t, sort.OrderBy, 2)
 			require.Equal(t, rankColumn, sort.OrderBy[0].Expr)
-			require.Equal(t, GetColExpr(search.TableDef.Cols[0].Typ, tag, 0), sort.OrderBy[1].Expr)
-			require.Equal(t, sort.OrderBy, search.GetIndexReaderParam().GetOrderBy())
+			if tc.boundProbe != "" {
+				require.Len(t, sort.OrderBy, 1)
+				require.Nil(t, search.IndexReaderParam.DistRange)
+				require.Empty(t, search.IndexReaderParam.OrderBy)
+				require.NotEmpty(t, search.RuntimeFilterProbeList)
+			} else {
+				require.Len(t, sort.OrderBy, 2)
+				require.Equal(t, GetColExpr(search.TableDef.Cols[0].Typ, tag, 0), sort.OrderBy[1].Expr)
+				require.Equal(t, sort.OrderBy, search.GetIndexReaderParam().GetOrderBy())
+			}
 			if tc.idOnly {
 				require.EqualValues(t, 0, ctx.projNode.ProjectList[0].GetCol().GetColPos())
 				return

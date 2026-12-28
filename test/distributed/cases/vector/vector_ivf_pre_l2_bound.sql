@@ -119,4 +119,13 @@ order by d limit 4 by rank with option 'mode=pre';
 select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7
 and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= 1.41421355
 order by d limit 4 by rank with option 'mode=pre';
+-- #36519. Reuse the same PRE plan across the SQL F32 boundary.
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) <= ? order by d limit 4 by rank with option 'mode=pre'";
+set @radius=1.41421353;
+execute bounded_pre using @radius;
+set @radius=1.41421355;
+execute bounded_pre using @radius;
+set @radius=1.4142135381698608;
+execute bounded_pre using @radius;
+deallocate prepare bounded_pre;
 drop database ivf_pre_l2_bound;

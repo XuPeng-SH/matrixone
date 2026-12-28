@@ -1933,6 +1933,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	//   no pre-filter: JOIN(scanNode, ivf_search)
 	//   pre-filter:    JOIN(scanNode, JOIN(ivf_search, secondScan))
 	var joinRootID int32
+	projectsScore := scorePredicate == nil && projectsIvfOrderScore(projNode, childNode, orderExpr)
+	var preFiltersScore bool
 
 	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
 	if !pushdownEnabled {
@@ -1955,6 +1957,19 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 					producerFilters = append(producerFilters, filter)
 				}
 			}
+		}
+		// A runtime bound stays on the PRE producer instead of becoming a
+		// reader range. Match the probe before the producer rebinds its columns.
+		if projectsScore && vecCtx.rankOption.GetMode() == "pre" && ivfCtx.origFuncName == metric.DistFn_L2Distance {
+			query := ivfCtx.vecLitArg.GetLit().GetVecVal()
+			preFiltersScore = slices.ContainsFunc(producerFilters, func(filter *plan.Expr) bool {
+				cmp := filter.GetF()
+				if len(cmp.GetArgs()) != 2 || cmp.Func == nil || !isRangeOp(cmp) {
+					return false
+				}
+				return matchesDistProbe(cmp.Args[0], ivfCtx.partPos, ivfCtx.origFuncName, query) ||
+					matchesDistProbe(cmp.Args[1], ivfCtx.partPos, ivfCtx.origFuncName, query)
+			})
 		}
 		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, producerFilters)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
@@ -2293,8 +2308,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
 	needsSQLScore := scorePredicate != nil
-	if !needsSQLScore && projectsIvfOrderScore(projNode, childNode, orderExpr) {
-		needsSQLScore = f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
+	if projectsScore {
+		// Keep the raw rank key, but expose the same F32 distance as the
+		// source WHERE regardless of where the bound was evaluated.
+		sourceScore := ordinaryOrder || tblCfg.CoveredScalar != nil || preFiltersScore
+		needsSQLScore = f64 || (sourceScore && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
 	}
 	if needsSQLScore {
 		// The F64 conversion stays in the final projection: POST filters

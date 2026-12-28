@@ -794,19 +794,23 @@ func (builder *QueryBuilder) getDistRangeFromFilters(
 	return remaining, &dr
 }
 
+// Probe identity is independent of whether a comparison's bound can be
+// extracted as a literal. A prepared bound still compares the same distance.
+func matchesDistProbe(expr *plan.Expr, partPos int32, origFuncName, query string) bool {
+	dist := expr.GetF()
+	if len(dist.GetArgs()) != 2 || dist.GetFunc().GetObjName() != origFuncName || query == "" ||
+		dist.Args[1].GetLit().GetVecVal() != query {
+		return false
+	}
+	col := dist.Args[0].GetCol()
+	return col != nil && col.ColPos == partPos
+}
+
 // Merge one literal comparison, keeping the tightest bound on each side.
 // Unrecognized or non-finite bounds must stay in the SQL WHERE.
 func mergeDistRangeFilter(dr *plan.DistRange, filter *plan.Expr, partPos int32, origFuncName, query string) bool {
 	cmp := filter.GetF()
-	if len(cmp.GetArgs()) != 2 {
-		return false
-	}
-	dist := cmp.Args[0].GetF()
-	if len(dist.GetArgs()) != 2 || dist.GetFunc().GetObjName() != origFuncName ||
-		dist.Args[1].GetLit().GetVecVal() != query {
-		return false
-	}
-	if col := dist.Args[0].GetCol(); col == nil || col.ColPos != partPos {
+	if len(cmp.GetArgs()) != 2 || !matchesDistProbe(cmp.Args[0], partPos, origFuncName, query) {
 		return false
 	}
 	bound := cmp.Args[1]
