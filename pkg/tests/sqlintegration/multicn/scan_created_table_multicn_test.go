@@ -79,7 +79,7 @@ func TestTxnCreatedScanTwoCN(t *testing.T) {
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(%s)/", cn.GetServiceConfig().CN.SQLAddress))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		conn, err := db.Conn(ctx)
+		conn, err := testutils.WaitForSQLConn(ctx, db)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, conn.Close()) })
 		conns[i] = conn

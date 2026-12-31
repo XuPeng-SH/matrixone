@@ -117,8 +117,7 @@ func CreateEngines(
 
 	rpcAgent = NewMockLogtailAgent()
 
-	rootDir := GetDefaultTestPath("engine_test", t)
-	os.RemoveAll(rootDir)
+	rootDir := t.TempDir()
 
 	s3Op, err := getS3SharedFileServiceOption(ctx, rootDir)
 	require.NoError(t, err)
@@ -138,7 +137,6 @@ func CreateEngines(
 	require.Nil(t, err)
 
 	mp = disttaeEngine.mp
-	disttaeEngine.rootDir = rootDir
 
 	return
 }
